@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>R2-D2 (littleBits) Bluefy BLE Helper</title>
+  <style>
+    body { font-family: -apple-system, system-ui, Arial, sans-serif; margin: 16px; }
+    button { padding: 10px 14px; font-size: 16px; margin: 6px 0; }
+    input, select, textarea { width: 100%; font-size: 16px; padding: 8px; margin: 6px 0 12px; }
+    .row { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 12px; margin: 12px 0; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; white-space: pre-wrap; }
+    .hint { color: #555; font-size: 14px; line-height: 1.35; }
+    .ok { color: #0a7a0a; }
+    .warn { color: #b35a00; }
+    .err { color: #b00020; }
+  </style>
+</head>
+<body>
+  <h2>R2-D2 / littleBits BLE Helper (for Bluefy)</h2>
+
+  <div class="card">
+    <div class="hint">
+      <b>How this works:</b> Bluefy can run Web Bluetooth. This page helps you connect to the droid hub,
+      lists BLE services/characteristics, and lets you send bytes.
+      <br><br>
+      <b>Important:</b> This file must be opened from an <b>HTTPS link</b> inside Bluefy (not from Files / local).
+    </div>
+  </div>
+
+  <div class="card">
+    <button id="btnConnect">1) Connect</button>
+    <button id="btnDisconnect" disabled>Disconnect</button>
+    <div id="status" class="hint"></div>
+  </div>
+
+  <div class="card">
+    <h3>2) Discover Services & Characteristics</h3>
+    <div class="hint">
+      After connecting, tap “Discover”. If you see lots of “Not allowed”, you may need to add the service UUID(s)
+      to “Optional Services” first (see below).
+    </div>
+
+    <label><b>Optional Services (comma-separated UUIDs)</b></label>
+    <input id="optionalServices" placeholder="Example: 0000180f-0000-1000-8000-00805f9b34fb" />
+
+    <button id="btnReconnectWithOptional">Reconnect using Optional Services</button>
+    <button id="btnDiscover" disabled>Discover</button>
+
+    <div id="discoverOut" class="mono"></div>
+  </div>
+
+  <div class="card">
+    <h3>3) Choose a writable Characteristic</h3>
+    <div class="hint">
+      Pick something that shows <b>write</b> or <b>writeWithoutResponse</b> in its properties.
+    </div>
+    <label><b>Writable characteristic</b></label>
+    <select id="charPicker" disabled></select>
+
+    <label><b>Send Hex Bytes</b> (spaces allowed)</label>
+    <input id="hexInput" placeholder="Example: 14 02 02 0F 8A 82" />
+
+    <button id="btnSend" disabled>Send</button>
+    <div id="sendOut" class="mono"></div>
+  </div>
+
+  <div class="card">
+    <h3>Tips (so you don’t get stuck)</h3>
+    <ul class="hint">
+      <li>If Connect shows no devices: power-cycle the droid hub and ensure no other phone is connected.</li>
+      <li>If Discover errors: put the service UUID(s) into “Optional Services” and use “Reconnect using Optional Services”.</li>
+      <li>If you don’t know UUIDs: use a BLE scanner app (e.g., nRF Connect / LightBlue) to read them, then paste here.</li>
+      <li>Many robotics hubs use a “UART-like” service with one write characteristic and one notify characteristic.</li>
+    </ul>
+  </div>
+
+<script>
+(() => {
+  let device = null;
+  let server = null;
+  let writableMap = new Map(); // key -> BluetoothRemoteGATTCharacteristic
+
+  const $ = (id) => document.getElementById(id);
+  const statusEl = $("status");
+  const discoverOut = $("discoverOut");
+  const sendOut = $("sendOut");
+  const charPicker = $("charPicker");
+
+  function setStatus(msg, cls="hint") {
+    statusEl.className = cls;
+    statusEl.textContent = msg;
+  }
+
+  function parseUUIDList(text) {
+    return text
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+
+  function hexToU8(hex) {
+    const cleaned = hex.replace(/0x/gi, "").replace(/[^0-9a-fA-F]/g, "");
+    if (cleaned.length % 2 !== 0) throw new Error("Hex length must be even (whole bytes).");
+    const bytes = new Uint8Array(cleaned.length / 2);
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = parseInt(cleaned.substr(i*2, 2), 16);
+    }
+    return bytes;
+  }
+
+  async function doConnect(optionalServices=[]) {
+    discoverOut.textContent = "";
+    sendOut.textContent = "";
+    charPicker.innerHTML = "";
+    charPicker.disabled = true;
+    $("btnSend").disabled = true;
+    $("btnDiscover").disabled = true;
+
+    setStatus("Opening Bluetooth picker…", "hint");
+
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: optionalServices
+    });
+
+    device.addEventListener("gattserverdisconnected", () => {
+      setStatus("Disconnected.", "warn");
+      $("btnDisconnect").disabled = true;
+      $("btnDiscover").disabled = true;
+      $("btnSend").disabled = true;
+      charPicker.disabled = true;
+    });
+
+    setStatus(`Connecting to ${device.name || "(unnamed device)"}…`, "hint");
+    server = await device.gatt.connect();
+
+    setStatus(`Connected to ${device.name || "(unnamed device)"}.`, "ok");
+    $("btnDisconnect").disabled = false;
+    $("btnDiscover").disabled = false;
+  }
+
+  async function doDisconnect() {
+    if (device?.gatt?.connected) device.gatt.disconnect();
+    device = null;
+    server = null;
+    setStatus("Disconnected.", "warn");
+    $("btnDisconnect").disabled = true;
+    $("btnDiscover").disabled = true;
+    $("btnSend").disabled = true;
+    charPicker.disabled = true;
+  }
+
+  async function doDiscover() {
+    if (!server) throw new Error("Not connected.");
+    discoverOut.textContent = "Discovering…\n";
+
+    writableMap.clear();
+    charPicker.innerHTML = "";
+    charPicker.disabled = true;
+
+    const services = await server.getPrimaryServices();
+    let out = [];
+    out.push(`Services found: ${services.length}\n`);
+
+    for (const svc of services) {
+      out.push(`SERVICE  ${svc.uuid}`);
+      let chars;
+      try {
+        chars = await svc.getCharacteristics();
+      } catch (e) {
+        out.push(`  (Could not read characteristics: ${e.message || e})`);
+        continue;
+      }
+
+      for (const ch of chars) {
+        const p = ch.properties;
+        const props = [
+          p.read ? "read" : null,
+          p.write ? "write" : null,
+          p.writeWithoutResponse ? "writeWithoutResponse" : null,
+          p.notify ? "notify" : null,
+          p.indicate ? "indicate" : null,
+        ].filter(Boolean).join(", ");
+
+        const key = `${svc.uuid} :: ${ch.uuid}`;
+        out.push(`  CHAR  ${ch.uuid}  [${props || "no props?"}]`);
+
+        if (p.write || p.writeWithoutResponse) {
+          writableMap.set(key, ch);
+        }
+      }
+      out.push("");
+    }
+
+    discoverOut.textContent = out.join("\n");
+
+    // Populate picker with writable characteristics
+    if (writableMap.size > 0) {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Select a writable characteristic…";
+      charPicker.appendChild(placeholder);
+
+      for (const key of writableMap.keys()) {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = key;
+        charPicker.appendChild(opt);
+      }
+
+      charPicker.disabled = false;
+      $("btnSend").disabled = false;
+      sendOut.textContent = `Writable characteristics found: ${writableMap.size}\nPick one and send hex bytes.`;
+    } else {
+      sendOut.textContent =
+        "No writable characteristics found.\n" +
+        "Try adding the service UUID(s) to Optional Services and Reconnect, then Discover again.\n" +
+        "Tip: use a BLE scanner app to see which service is the 'custom' one.";
+      $("btnSend").disabled = true;
+      charPicker.disabled = true;
+    }
+  }
+
+  async function doSend() {
+    const key = charPicker.value;
+    if (!key) throw new Error("Pick a writable characteristic first.");
+    const ch = writableMap.get(key);
+    if (!ch) throw new Error("Characteristic not found (re-discover).");
+
+    const hex = $("hexInput").value.trim();
+    if (!hex) throw new Error("Enter some hex bytes first.");
+
+    const bytes = hexToU8(hex);
+
+    sendOut.textContent = `Sending ${bytes.length} bytes to:\n${key}\n\nData (hex): ${hex}\n`;
+
+    // Prefer writeWithoutResponse if available (often better for motor control)
+    if (ch.properties.writeWithoutResponse) {
+      await ch.writeValueWithoutResponse(bytes);
+    } else {
+      await ch.writeValue(bytes);
+    }
+
+    sendOut.textContent += "\n✅ Sent!";
+  }
+
+  $("btnConnect").addEventListener("click", async () => {
+    try {
+      await doConnect([]);
+    } catch (e) {
+      setStatus(`Connect failed: ${e.message || e}`, "err");
+    }
+  });
+
+  $("btnReconnectWithOptional").addEventListener("click", async () => {
+    try {
+      const list = parseUUIDList($("optionalServices").value);
+      // Reconnect fresh (helps on iOS/Bluefy)
+      await doDisconnect();
+      await doConnect(list);
+    } catch (e) {
+      setStatus(`Reconnect failed: ${e.message || e}`, "err");
+    }
+  });
+
+  $("btnDisconnect").addEventListener("click", async () => {
+    try { await doDisconnect(); } catch {}
+  });
+
+  $("btnDiscover").addEventListener("click", async () => {
+    try {
+      await doDiscover();
+    } catch (e) {
+      discoverOut.textContent += `\n\n❌ Discover failed: ${e.message || e}\n`;
+    }
+  });
+
+  $("btnSend").addEventListener("click", async () => {
+    try {
+      await doSend();
+    } catch (e) {
+      sendOut.textContent += `\n\n❌ Send failed: ${e.message || e}\n`;
+    }
+  });
+
+  setStatus("Ready. Tap Connect.", "hint");
+})();
+</script>
+</body>
+</html>
